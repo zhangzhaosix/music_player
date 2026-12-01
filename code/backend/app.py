@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
 from flask import Flask, render_template, request, jsonify, send_from_directory, Response, stream_with_context, redirect
 from audio_analysis import AudioAnalysis, MIMES, MAX_AUDIO_BYTES, probe_audio
-from gdstudio import GDStudioClient
+from gdstudio import GDStudioClient, process_lock
 
 # 配置
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,7 +38,10 @@ MUSICBOX_API_BASE = 'https://fy-musicbox-api.mu-jie.cc'
 MUSICBOX_ORIGIN = 'https://mu-jie.cc'
 _stream_session = None
 _lyrics_cache = {}
-_lyrics_cache_ttl = 21600
+_lyrics_lock = threading.Lock()
+_lyrics_cache_ttl = 7 * 24 * 3600
+LYRICS_CACHE_FILE = os.path.join(BASE_DIR, '.cache', 'lyrics.json')
+LYRICS_REQUEST_BUDGET = 6
 _playback_cache = {}
 _playback_requests = {}
 _request_lock = threading.RLock()
@@ -239,28 +242,61 @@ def has_lyrics_text(lyrics):
 
 def get_cached_lyrics(song_ref):
     cache_key = qjjlb_song_identity_key_from_url(song_ref)
-    cached = _lyrics_cache.get(cache_key) if cache_key else None
-    if not cached:
+    if not cache_key:
         return None
-    if time.time() - cached['ts'] > _lyrics_cache_ttl:
-        _lyrics_cache.pop(cache_key, None)
-        return None
+    with _lyrics_lock:
+        cached = _lyrics_cache.get(cache_key)
+        if not cached or time.time() - cached['ts'] > _lyrics_cache_ttl:
+            cached = read_lyrics_cache().get(cache_key)
+        if not cached:
+            return None
+        return {
+            'lyrics': [dict(item) for item in cached['lyrics']],
+            'lyrics_source': cached.get('lyrics_source', ''),
+            'lyrics_cached': True,
+        }
+
+
+def read_lyrics_cache():
+    try:
+        with open(LYRICS_CACHE_FILE, encoding='utf-8') as file:
+            data = json.load(file)
+    except (OSError, ValueError):
+        return {}
+    cutoff = time.time() - _lyrics_cache_ttl
     return {
-        'lyrics': [dict(item) for item in cached['lyrics']],
-        'lyrics_source': cached.get('lyrics_source', ''),
-        'lyrics_cached': True,
-    }
+        key: entry for key, entry in data.items()
+        if isinstance(entry, dict) and isinstance(entry.get('ts'), (int, float))
+        and entry['ts'] >= cutoff and has_lyrics_text(entry.get('lyrics'))
+        and all(isinstance(line, dict) for line in entry['lyrics'])
+    } if isinstance(data, dict) else {}
 
 
 def store_cached_lyrics(song_ref, lyrics, lyrics_source=''):
     cache_key = qjjlb_song_identity_key_from_url(song_ref)
     if not cache_key or not has_lyrics_text(lyrics):
         return
-    _lyrics_cache[cache_key] = {
+    entry = {
         'ts': time.time(),
-        'lyrics': [dict(item) for item in lyrics],
+        'lyrics': [dict(item) for item in lyrics if isinstance(item, dict)],
         'lyrics_source': str(lyrics_source or '').strip(),
     }
+    if len(json.dumps(entry, ensure_ascii=False).encode('utf-8')) > 65536:
+        return
+    with _lyrics_lock:
+        _lyrics_cache.pop(cache_key, None)
+        _lyrics_cache[cache_key] = entry
+        if len(_lyrics_cache) > CACHE_LIMIT:
+            _lyrics_cache.pop(next(iter(_lyrics_cache)))
+        try:
+            with process_lock(LYRICS_CACHE_FILE + '.lock', time.monotonic() + 0.25):
+                saved = read_lyrics_cache()
+                saved[cache_key] = entry
+                newest = sorted(saved, key=lambda key: saved[key]['ts'], reverse=True)[:CACHE_LIMIT]
+                write_json(LYRICS_CACHE_FILE, {key: saved[key] for key in newest})
+        except (OSError, TimeoutError):
+            # The current request remains usable if the local disk cache cannot be written.
+            pass
 
 
 def song_identity_key(song):
@@ -1018,18 +1054,31 @@ def set_lyrics_state(info, song_ref='', lyrics_source='', lyrics_error=''):
     lyrics = info.get('lyrics') if isinstance(info.get('lyrics'), list) else []
     info['lyrics'] = lyrics
     info['lyrics_source'] = str(lyrics_source or '').strip()
-    info['lyrics_cached'] = False
+    info['lyrics_cached'] = bool(info.get('lyrics_cached'))
     if has_real_lyrics_entries(lyrics):
         info['lyrics_status'] = 'ok'
         info['lyrics_message'] = ''
-        store_cached_lyrics(song_ref, lyrics, lyrics_source)
+        if not info['lyrics_cached']:
+            store_cached_lyrics(song_ref, lyrics, lyrics_source)
     elif lyrics_error:
         info['lyrics_status'] = 'source_error'
         info['lyrics_message'] = '歌词服务暂时不可用，播放不受影响；下次播放会自动重试。'
+        if playback_error_code(lyrics_error) == 'source_restricted' or '歌词服务要求稍后重试' in lyrics_error:
+            info['lyrics_retryable'] = False
+            info['lyrics_message'] = '歌词源暂时限制访问，音乐会继续播放。请稍后重试歌词。'
     else:
         info['lyrics_status'] = 'not_found'
         info['lyrics_message'] = '暂未找到歌词，可能为纯音乐或歌词源尚未收录。'
     return info
+
+
+def fetch_netease_lyrics(lyric_id):
+    data, error = gd_client.request('lyric', id=lyric_id, deadline=time.monotonic() + LYRICS_REQUEST_BUDGET)
+    if error:
+        return [], error
+    if not isinstance(data, dict) or 'lyric' not in data or data.get('error') or not isinstance(data['lyric'], (str, type(None))):
+        return [], 'GD 音乐台返回的歌词信息无效'
+    return parse_lrc_text(data['lyric']), ''
 
 
 def resolve_qjjlb_song_info(song_url, include_lyrics=True):
@@ -1105,17 +1154,17 @@ def resolve_qjjlb_song_info_uncached(song_url, include_lyrics=True):
             return None, 'GD 音乐台未提供播放地址'
         _gd_stream_urls.add(mp3_url)
         lyric_id = params.get('lyric_id', '') or song_id
-        lyrics, lyric_error = [], ''
+        lyrics, lyric_error, cached = [], '', None
         if include_lyrics:
             cached = get_cached_lyrics(song_url)
             if cached:
                 lyrics = cached['lyrics']
             else:
-                lyric_data, lyric_error = gd_client.request('lyric', id=lyric_id, deadline=time.monotonic() + 4)
-                if isinstance(lyric_data, dict):
-                    lyrics = parse_lrc_text(lyric_data.get('lyric', ''))
+                lyrics, lyric_error = fetch_netease_lyrics(lyric_id)
         info = {'mp3_url': mp3_url, 'song_ref': song_url, 'lyric_id': lyric_id,
                 'lyrics': lyrics, 'stream_only': True, 'download_allowed': False}
+        if cached:
+            info.update(cached)
         return (set_lyrics_state(info, song_url, 'netease', lyric_error) if include_lyrics else info), None
 
     if provider in ('kuwo', 'qq'):
@@ -1289,7 +1338,6 @@ def resolve_song_lyrics(song_ref='', title='', artist='', primary_info=None, pri
         source = fallback_info.get('lyrics_source') or urllib.parse.urlparse(
             song_ref_from_song(fallback_info)
         ).netloc
-        store_cached_lyrics(song_ref, lyrics, source)
         return {
             'lyrics': lyrics,
             'lyrics_status': 'ok',
@@ -1470,9 +1518,8 @@ def api_song_info():
         if parsed_ref.scheme == 'qjjlb' and parsed_ref.netloc == 'netease':
             parts = urllib.parse.parse_qs(parsed_ref.query)
             lyric_id = parts.get('lyric_id', parts.get('id', ['']))[0]
-            data, error = gd_client.request('lyric', id=lyric_id, deadline=time.monotonic() + 4)
-            lyric = data.get('lyric', '') if isinstance(data, dict) else ''
-            return jsonify(set_lyrics_state({'lyrics': parse_lrc_text(lyric)}, song_ref, 'netease', error))
+            lyrics, error = fetch_netease_lyrics(lyric_id)
+            return jsonify(set_lyrics_state({'lyrics': lyrics}, song_ref, 'netease', error))
         try:
             info, err = get_song_info(lookup_url)
         except requests.RequestException:

@@ -8,10 +8,20 @@ const source = readFileSync(join(__dirname, '../code/frontend/static/app.js'), '
 const functions = source.slice(source.indexOf('async function hydrateCurrentSongDetails'), source.indexOf('async function prefetchNextSong'));
 const merge = source.slice(source.indexOf('function mergeSongInfo'), source.indexOf('async function loadOnlineSongInfo'));
 
-function fixture(fetchInfo) {
+function fixture(fetchInfo, { holdRetries = false } = {}) {
     const song = { id: 'one', title: 'Song', url: 'qjjlb://qq?mid=one', lyrics: [], lyrics_status: 'loading' };
+    const delays = [];
+    const pendingTimers = new Set();
     const context = vm.createContext({
         AbortController, AbortSignal,
+        delays, pendingTimers,
+        setTimeout(callback, delay) {
+            delays.push(delay);
+            const timer = holdRetries ? Symbol() : setImmediate(callback);
+            pendingTimers.add(timer);
+            return timer;
+        },
+        clearTimeout(timer) { pendingTimers.delete(timer); if (!holdRetries) clearImmediate(timer); },
         state: { currentSong: song, queue: [], playHistory: [] },
         playbackState: { playToken: 1, detailController: null },
         fetchOnlineSongInfo: fetchInfo,
@@ -25,14 +35,15 @@ function fixture(fetchInfo) {
     return context;
 }
 
-test('transient failure retries once and displays recovered lyrics without touching audio', async () => {
+test('503s back off before displaying recovered lyrics without touching audio', async () => {
     let requests = 0;
     const c = fixture(async (url, song, options) => {
         assert.equal(options.lyricsOnly, true);
-        return ++requests === 1 ? null : { lyrics_status: 'ok', lyrics: [{ time: 1, text: 'recovered' }] };
+        return ++requests < 3 ? { lyrics_status: 'source_error' } : { lyrics_status: 'ok', lyrics: [{ time: 1, text: 'recovered' }] };
     });
     await c.hydrateCurrentSongDetails(c.state.currentSong, 1);
-    assert.equal(requests, 2);
+    assert.equal(requests, 3);
+    assert.deepEqual(c.delays, [4000, 12000]);
     assert.equal(c.state.currentSong.lyrics_status, 'ok');
     assert.equal(c.state.currentSong.lyrics[0].text, 'recovered');
 });
@@ -41,8 +52,32 @@ test('persistent failure exits loading and offers a retryable state', async () =
     let requests = 0;
     const c = fixture(async () => { requests++; return null; });
     await c.hydrateCurrentSongDetails(c.state.currentSong, 1);
-    assert.equal(requests, 2);
+    assert.equal(requests, 3);
     assert.equal(c.state.currentSong.lyrics_status, 'source_error');
+});
+
+test('upstream access restrictions do not schedule automatic retries', async () => {
+    let requests = 0;
+    const c = fixture(async () => {
+        requests++;
+        return { lyrics_status: 'source_error', lyrics_retryable: false, lyrics_message: '请稍后重试歌词' };
+    });
+    await c.hydrateCurrentSongDetails(c.state.currentSong, 1);
+    assert.equal(requests, 1);
+    assert.deepEqual(c.delays, []);
+    assert.equal(c.state.currentSong.lyrics_message, '请稍后重试歌词');
+});
+
+test('a song change cancels the scheduled retry immediately', async () => {
+    let requests = 0;
+    const c = fixture(async () => { requests++; return null; }, { holdRetries: true });
+    const pending = c.hydrateCurrentSongDetails(c.state.currentSong, 1);
+    await new Promise(setImmediate);
+    assert.equal(c.pendingTimers.size, 1);
+    c.playbackState.detailController.abort();
+    await pending;
+    assert.equal(c.pendingTimers.size, 0);
+    assert.equal(requests, 1);
 });
 
 test('missing lyrics are not repeatedly requested', async () => {

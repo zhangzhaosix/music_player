@@ -61,6 +61,7 @@ const playerArtist = $('playerArtist');
 let playerCover = $('playerCover');
 const initialCoverUrl = playerCover.getAttribute('src');
 let pendingCover = null;
+let coverTransition = null;
 const equalizer = $('equalizer');
 const batchToolbar = $('batchToolbar');
 const batchCount = $('batchCount');
@@ -147,9 +148,31 @@ async function syncPlayerCover(url) {
     if (pendingCover !== replacement) return;
     pendingCover = null;
     if (playerCover.getAttribute('src') === replacement.getAttribute('src')) return;
+    const previous = playerCover;
     playerCover.replaceWith(replacement);
     playerCover = replacement;
-    fadeContent(playerCover);
+    crossfadePlayerCover(previous);
+}
+
+function crossfadePlayerCover(previous) {
+    if (!previous.animate) return;
+    coverTransition?.animation.cancel();
+    coverTransition?.element.remove();
+    coverTransition = null;
+    if (reducedMotion.matches || document.hidden) return;
+    previous.removeAttribute('id');
+    previous.classList.add('cover-outgoing');
+    playerCover.after(previous);
+    const animation = previous.animate({ opacity: [1, 0] }, {
+        duration: 320, easing: 'cubic-bezier(.2, .75, .25, 1)', fill: 'forwards',
+    });
+    const transition = { element: previous, animation };
+    coverTransition = transition;
+    const finish = () => {
+        previous.remove();
+        if (coverTransition === transition) coverTransition = null;
+    };
+    animation.finished.then(finish, finish);
 }
 
 // ─── 工具栏 ─────────────────────────────────────────────
@@ -294,9 +317,43 @@ function getLyricStatusMessage(song) {
     if (!song) return '搜索新声音，或继续听你的收藏。';
     if (song.lyrics_status === 'loading') return song.lyrics_message || '正在加载真实歌词…';
     if (song.lyrics_status === 'source_error') {
-        return '歌词暂时没加载出来，音乐会继续播放。';
+        return song.lyrics_message || '歌词暂时没加载出来，音乐会继续播放。';
     }
     return song.lyrics_message || '暂未找到歌词，可能为纯音乐或歌词源尚未收录。';
+}
+
+const lyricMotion = { frame: null, scroll: null, progress: -1 };
+
+function stopLyricMotion() {
+    if (lyricMotion.frame !== null) cancelAnimationFrame(lyricMotion.frame);
+    lyricMotion.frame = null;
+    lyricMotion.scroll = null;
+}
+
+function canAnimateLyrics() {
+    return state.isPlaying && !state.isLoading && !state.isBuffering && !state.isSeeking && state.lyricsFollow
+        && !document.hidden && !reducedMotion.matches && !playerBar.classList.contains('motion-suspended');
+}
+
+function animateLyrics(now) {
+    lyricMotion.frame = null;
+    syncLyricHighlight();
+    const scroll = lyricMotion.scroll;
+    if (!scroll || lyricMotion.frame === null) return;
+    if (scroll.started === null) scroll.started = now;
+    const elapsed = Math.min(1, (now - scroll.started) / scroll.duration);
+    lyricsList.scrollTop = scroll.from + (scroll.to - scroll.from) * (1 - Math.pow(1 - elapsed, 3));
+    if (elapsed === 1) lyricMotion.scroll = null;
+}
+
+function syncLyricMotionVisibility() {
+    if (!canAnimateLyrics()) {
+        stopLyricMotion();
+        if (reducedMotion.matches && state.lyricsFollow && !document.hidden
+            && !playerBar.classList.contains('motion-suspended')) syncLyricHighlight(true);
+        return;
+    }
+    syncLyricHighlight(true);
 }
 
 function renderLyrics(song) {
@@ -310,20 +367,23 @@ function renderLyrics(song) {
         lyricEntries.map(line => [line.time ?? '', line.text]),
     ]);
     if (state.currentLyricsKey === lyricsKey) return;
+    stopLyricMotion();
+    lyricMotion.progress = -1;
     state.currentLyricsKey = lyricsKey;
     state.currentLyricIndex = -1;
     state.lyricsFollow = true;
+    lyricsList.classList.remove('is-browsing');
     $('resumeLyricsBtn').hidden = true;
     const fallbackNotice = !hasRealLyrics(song)
         ? `<p class="lyric-note" role="status">${escapeHtml(getLyricStatusMessage(song))}</p>${song?.lyrics_status === 'source_error' ? '<button class="btn-secondary" onclick="retryCurrentLyrics()">重试歌词</button>' : ''}`
         : '';
     lyricsList.innerHTML = fallbackNotice + lyricEntries
-        .map((line, index) => `<p class="lyric-line" data-lyric-index="${index}" data-time="${line.time ?? ''}">${escapeHtml(line.text)}</p>`)
+        .map((line, index) => `<p class="lyric-line" data-lyric-index="${index}" data-time="${line.time ?? ''}"><span class="lyric-text">${escapeHtml(line.text)}</span></p>`)
         .join('');
     lyricsList.scrollTop = 0;
     state.lyricLines = Array.from(lyricsList.querySelectorAll('.lyric-line'));
     state.timedLyrics = lyricEntries.map((line, index) => ({ index, time: line.time }))
-        .filter(line => line.time !== null && line.time >= 0);
+        .filter(line => line.time !== null && line.time >= 0).sort((a, b) => a.time - b.time);
     lyricsList.closest('.lyric-panels').classList.toggle('empty-lyrics', lyricEntries.length === 0);
     $('lyricsEffectBtn').hidden = state.timedLyrics.length === 0;
 }
@@ -332,24 +392,63 @@ function syncLyricHighlight(forceScroll = false) {
     if (!lyricsList) return;
     const lines = state.lyricLines;
     if (!lines.length || !state.timedLyrics.length) return;
-    let activeIndex = -1;
-    for (const item of state.timedLyrics) {
-        if (item.time > audio.currentTime + 0.2) break;
-        activeIndex = item.index;
+    const moving = canAnimateLyrics();
+    if (!moving) stopLyricMotion();
+    else if (lyricMotion.frame === null) lyricMotion.frame = requestAnimationFrame(animateLyrics);
+
+    // Keep the audio clock authoritative, including dense lines and backward seeks.
+    let low = 0, high = state.timedLyrics.length - 1;
+    while (low <= high) {
+        const middle = (low + high) >> 1;
+        if (state.timedLyrics[middle].time <= audio.currentTime + 0.2) low = middle + 1;
+        else high = middle - 1;
     }
-    if (activeIndex === state.currentLyricIndex && !forceScroll) return;
-    if (activeIndex !== state.currentLyricIndex) {
-        lines[state.currentLyricIndex]?.classList.remove('active');
-        lines[state.currentLyricIndex]?.removeAttribute('aria-current');
-        lines[activeIndex]?.classList.add('active');
-        lines[activeIndex]?.setAttribute('aria-current', 'true');
+    const current = state.timedLyrics[high];
+    const next = state.timedLyrics[high + 1];
+    const activeIndex = current?.index ?? -1;
+    const changed = activeIndex !== state.currentLyricIndex;
+    if (changed) {
+        const affected = new Set();
+        for (const center of [state.currentLyricIndex, activeIndex]) {
+            if (center < 0) continue;
+            for (let offset = -2; offset <= 2; offset++) affected.add(center + offset);
+        }
+        for (const index of affected) {
+            const line = lines[index];
+            if (!line) continue;
+            const distance = activeIndex < 0 ? Infinity : index - activeIndex;
+            line.classList.toggle('active', distance === 0);
+            line.classList.toggle('lyric-previous', distance === -1);
+            line.classList.toggle('lyric-next', distance === 1);
+            line.classList.toggle('lyric-near', Math.abs(distance) === 2);
+            if (distance === 0) line.setAttribute('aria-current', 'true');
+            else { line.removeAttribute('aria-current'); line.style.removeProperty('--lyric-progress'); }
+        }
         state.currentLyricIndex = activeIndex;
+        lyricMotion.progress = -1;
     }
     const activeLine = lines[activeIndex];
-    if ((state.isPlaying || forceScroll) && state.lyricsFollow) {
-        const top = activeLine ? activeLine.offsetTop - lyricsList.clientHeight / 2 + activeLine.clientHeight / 2 : 0;
+    const interval = next && current ? next.time - current.time : 0;
+    // This is whole-line emphasis from real line timestamps, never simulated word timing.
+    if (activeLine && (moving || changed || forceScroll)) {
+        const progress = interval >= 1 && interval <= 16 && !reducedMotion.matches
+            ? Math.max(0, Math.min(1, (audio.currentTime - current.time) / interval)) : 0;
+        const rounded = Math.round(progress * 1000) / 1000;
+        if (rounded !== lyricMotion.progress) {
+            activeLine.style.setProperty('--lyric-progress', String(rounded));
+            lyricMotion.progress = rounded;
+        }
+    }
+    const following = state.isPlaying && !state.isLoading && !state.isBuffering && !state.isSeeking
+        && !document.hidden && !playerBar.classList.contains('motion-suspended');
+    if ((changed || forceScroll) && (following || forceScroll) && state.lyricsFollow) {
+        const target = activeLine ? activeLine.offsetTop - lyricsList.clientHeight / 2 + activeLine.clientHeight / 2 : 0;
+        const top = Math.max(0, Math.min(target, lyricsList.scrollHeight - lyricsList.clientHeight));
         const nearby = Math.abs(top - lyricsList.scrollTop) <= lyricsList.clientHeight;
-        lyricsList.scrollTo({ top, behavior: nearby && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant' });
+        lyricMotion.scroll = moving && nearby && Math.abs(top - lyricsList.scrollTop) > 1
+            ? { from: lyricsList.scrollTop, to: top, started: null, duration: Math.min(620, Math.max(160, interval * 450 || 520)) }
+            : null;
+        if (!lyricMotion.scroll) lyricsList.scrollTo({ top, behavior: 'instant' });
     }
 }
 
@@ -375,10 +474,10 @@ function syncImmersivePlayerUI() {
     playerBar.querySelector('.lyrics-toolbar').hidden = !song;
     playerBar.querySelector('.lyric-panels').hidden = !song;
     syncDownloadCurrentButton();
-    playBtn.title = waitingToRetry ? '取消自动重试' : state.isLoading ? '正在连接音频' : (state.isPlaying ? '暂停' : (song ? '播放' : '找歌播放'));
+    playBtn.title = state.isLoading ? '取消连接' : waitingToRetry ? '取消自动重试' : (state.isPlaying ? '暂停' : (song ? '播放' : '找歌播放'));
     playBtn.classList.toggle('shows-pause', state.isPlaying || waitingToRetry);
     playBtn.setAttribute('aria-label', playBtn.title);
-    playBtn.disabled = state.isLoading;
+    playBtn.disabled = false;
     playBtn.setAttribute('aria-busy', String(state.isLoading));
     [prevBtn, nextBtn, favoriteCurrentBtn].forEach(control => control.disabled = !song);
     progressBar.disabled = !song || !Number.isFinite(audio.duration) || audio.duration <= 0;
@@ -393,7 +492,7 @@ function syncImmersivePlayerUI() {
     if (!state.isLoading || !coverUrl.startsWith('/api/gd-cover/')) void syncPlayerCover(coverUrl);
 
     renderLyrics(song);
-    syncLyricHighlight();
+    syncLyricHighlight(canAnimateLyrics() && lyricMotion.frame === null);
     syncFavoriteCurrentButton();
 }
 
@@ -819,6 +918,8 @@ function renderQueue() {
 function pauseLyricFollow() {
     if (!state.timedLyrics.length || !state.lyricsFollow) return;
     state.lyricsFollow = false;
+    stopLyricMotion();
+    lyricsList.classList.add('is-browsing');
     lyricsList.scrollTo({ top: lyricsList.scrollTop, behavior: 'instant' });
     $('resumeLyricsBtn').hidden = false;
 }
@@ -832,10 +933,17 @@ lyricsList.addEventListener('keydown', event => {
 });
 $('resumeLyricsBtn').addEventListener('click', () => {
     state.lyricsFollow = true;
+    lyricsList.classList.remove('is-browsing');
     $('resumeLyricsBtn').hidden = true;
     syncLyricHighlight(true);
     lyricsList.focus({ preventScroll: true });
 });
+if ('ResizeObserver' in window) {
+    new ResizeObserver(() => {
+        if (state.lyricsFollow && lyricsList.clientHeight && !document.hidden
+            && !playerBar.classList.contains('motion-suspended')) syncLyricHighlight(true);
+    }).observe(lyricsList);
+}
 // Keep keyboard focus in the visible sheet or dialog and restore it on close.
 function focusDialog(overlay) {
     overlay.returnFocus = document.activeElement;
@@ -1905,7 +2013,8 @@ async function fetchOnlineSongInfo(songUrl, song = null, options = {}) {
         if (fallbackOnly) params.set('fallback_only', '1');
         if (song?.album) params.set('album', song.album);
         if (song?.version) params.set('version', song.version);
-        const timeout = AbortSignal.timeout(playbackOnly ? Math.max(1, (deadline || Date.now() + 10000) - Date.now()) : 45000);
+        const requestBudget = lyricsOnly && /^qjjlb:\/\/netease[/?]/i.test(songUrl) ? 9000 : 45000;
+        const timeout = AbortSignal.timeout(playbackOnly ? Math.max(1, (deadline || Date.now() + 10000) - Date.now()) : requestBudget);
         const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
         const resp = await fetch(`/api/song-info?${params.toString()}`, { signal: requestSignal });
         const data = await resp.json();
@@ -2025,18 +2134,22 @@ async function hydrateCurrentSongDetails(song, playToken) {
     playbackState.detailController?.abort();
     const controller = new AbortController();
     playbackState.detailController = controller;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const retryDelays = [4000, 12000];
+    const stillCurrent = () => !controller.signal.aborted && playToken === playbackState.playToken && state.currentSong?.id === song.id;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
         const info = songUrl ? await fetchOnlineSongInfo(songUrl, song, {
             lyricsOnly: true,
-            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]),
+            signal: controller.signal,
             silent: true,
         }) : { lyrics: [], lyrics_status: 'not_found' };
-        if (controller.signal.aborted || playToken !== playbackState.playToken || state.currentSong?.id !== song.id) return;
+        if (!stillCurrent()) return;
         const failed = !info || info.lyrics_status === 'source_error';
-        if (failed && attempt === 0) {
+        if (failed && info?.lyrics_retryable !== false && attempt < retryDelays.length) {
             state.currentSong.lyrics_status = 'loading';
-            state.currentSong.lyrics_message = '歌词连接有些慢，正在重试…';
+            state.currentSong.lyrics_message = '歌词服务暂时未响应，稍后会自动重试。';
             syncImmersivePlayerUI();
+            await waitForLyricsRetry(retryDelays[attempt], controller.signal);
+            if (!stillCurrent()) return;
             continue;
         }
         state.currentSong = mergeSongInfo(state.currentSong, info || { lyrics: [], lyrics_status: 'source_error' });
@@ -2044,6 +2157,19 @@ async function hydrateCurrentSongDetails(song, playToken) {
         savePlaybackState();
         return;
     }
+}
+
+function waitForLyricsRetry(ms, signal) {
+    return new Promise(resolve => {
+        if (signal.aborted) { resolve(); return; }
+        const timer = setTimeout(done, ms);
+        function done() {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', done);
+            resolve();
+        }
+        signal.addEventListener('abort', done, { once: true });
+    });
 }
 
 function retryCurrentLyrics() {
@@ -2101,13 +2227,39 @@ async function prefetchNextSong() {
 
 
 function togglePlayPause() {
+    if (state.isLoading) {
+        // Invalidate the in-flight start before aborting; a late response must never restart it.
+        playbackState.playToken += 1;
+        playbackState.analysisToken += 1;
+        playbackState.playController?.abort();
+        playbackState.analysisController?.abort();
+        playbackState.detailController?.abort();
+        cancelAutomaticPlayback();
+        if (audio.currentTime > 0) state.resumeTime = audio.currentTime;
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+        state.isPlaying = false;
+        state.isLoading = false;
+        state.isBuffering = false;
+        state.isSeeking = false;
+        if (!hasRealLyrics(state.currentSong) && state.currentSong?.lyrics_status === 'loading') {
+            state.currentSong.lyrics_status = 'idle';
+            state.currentSong.lyrics_message = '播放后显示歌词。';
+        }
+        equalizer.classList.add('paused');
+        clearSeekFeedback();
+        updatePlayButtons();
+        syncImmersivePlayerUI();
+        savePlaybackState();
+        return;
+    }
     if (playbackState.autoAdvance?.timer != null || playbackState.autoAdvance?.waitingForNetwork) {
         cancelAutomaticPlayback();
         syncImmersivePlayerUI();
         savePlaybackState();
         return;
     }
-    if (state.isLoading) return;
     if (state.playbackError) { retryCurrentPlayback(); return; }
     if (!state.currentSong && !audio.src) {
         focusMusicSearch();
@@ -3316,7 +3468,12 @@ function playPlaylist(plId) {
 async function init() {
     const ambience = playerBar.querySelector('.player-ambience');
     let playerInView = true;
-    const syncAmbience = () => { ambience.hidden = document.hidden || !playerInView; };
+    const syncAmbience = () => {
+        ambience.hidden = document.hidden || !playerInView;
+        playerBar.classList.toggle('motion-suspended', ambience.hidden);
+        syncLyricMotionVisibility();
+        if (ambience.hidden || reducedMotion.matches) coverTransition?.animation.cancel();
+    };
     if ('IntersectionObserver' in window) {
         const visibleRatio = 0.15;
         new IntersectionObserver(([entry]) => {
@@ -3325,6 +3482,7 @@ async function init() {
         }, { threshold: visibleRatio }).observe(playerBar);
     }
     document.addEventListener('visibilitychange', syncAmbience);
+    reducedMotion.addEventListener('change', syncAmbience);
     syncAmbience();
     setInterval(updateGDServerStatus, 20000);
     try {

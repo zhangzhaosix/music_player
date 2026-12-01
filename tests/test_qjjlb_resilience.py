@@ -16,6 +16,11 @@ class QjjlbResilienceTests(unittest.TestCase):
         app._gd_page_cache.clear()
         app._playback_cache.clear()
         app._lyrics_cache.clear()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        patcher = patch.object(app, 'LYRICS_CACHE_FILE', str(Path(temp.name) / 'lyrics.json'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_api_search_returns_friendly_error_with_502_status(self):
         client = app.app.test_client()
@@ -1037,6 +1042,35 @@ class QjjlbResilienceTests(unittest.TestCase):
         self.assertEqual(first['mp3_url'], 'https://test/standard.mp3')
         self.assertEqual(second['lyrics'], [{'time': 1, 'text': 'real line'}])
         self.assertIsNotNone(app.get_cached_lyrics(ref))
+
+    def test_lyrics_cache_survives_restart_and_stays_with_exact_recording(self):
+        ref = 'qjjlb://netease?id=1406036590&lyric_id=1406036590'
+        client = app.app.test_client()
+        with patch.object(app.gd_client, 'request', return_value=({'lyric': '[00:02.00]test lyric'}, None)):
+            response = client.get('/api/song-info', query_string={'url': ref, 'lyrics_only': 1}).json
+        self.assertEqual(response['lyrics_status'], 'ok')
+        app._lyrics_cache.clear()
+        with patch.object(app.gd_client, 'request', return_value=(None, 'GD temporary error')) as upstream:
+            saved = client.get('/api/song-info', query_string={'url': 'qjjlb://netease?id=1406036590', 'lyrics_only': 1}).json
+            other = client.get('/api/song-info', query_string={'url': 'qjjlb://netease?id=2098454710', 'lyrics_only': 1}).json
+        self.assertTrue(saved['lyrics_cached'])
+        self.assertEqual(saved['lyrics'], [{'time': 2.0, 'text': 'test lyric'}])
+        self.assertEqual(other['lyrics_status'], 'source_error')
+        self.assertEqual(other['lyrics'], [])
+        upstream.assert_called_once()
+
+    def test_lyrics_only_distinguishes_bad_payload_empty_lyrics_and_cooldown(self):
+        ref = 'qjjlb://netease?id=lyric-result'
+        for result, expected, retryable in [
+            (({'message': 'temporary failure'}, None), 'source_error', True),
+            (({'lyric': ''}, None), 'not_found', True),
+            ((None, 'GD 音乐台歌词服务要求稍后重试'), 'source_error', False),
+            ((None, 'GD 音乐台请求受限，请稍后重试'), 'source_error', False),
+        ]:
+            with self.subTest(result=result), patch.object(app.gd_client, 'request', return_value=result):
+                response = app.app.test_client().get('/api/song-info', query_string={'url': ref, 'lyrics_only': 1}).json
+                self.assertEqual(response['lyrics_status'], expected)
+                self.assertEqual(response.get('lyrics_retryable', True), retryable)
 
     def test_netease_temporary_errors_are_not_cached(self):
         with patch.object(app.gd_client, 'request', side_effect=[(None, 'timeout'), ({'url': 'https://test/new.mp3'}, None)]) as fetch:

@@ -62,6 +62,19 @@ class GDStudioClientTests(unittest.TestCase):
         self.now += 2
         self.assertIsNone(self.client.request('lyric')[1])
 
+    def test_503_lyrics_retry_after_does_not_suspend_audio_resolution(self):
+        self.session.response = Response(503, headers={'Retry-After': '20'})
+        self.assertIn('歌词服务要求稍后重试', self.client.request('lyric')[1])
+        self.session.response = Response(body='{"url":"https://example.com/song.mp3"}')
+        self.now += 19
+        self.assertIsNone(self.client.request('url')[1])
+        restarted = GDStudioClient(self.path, self.session, lambda: self.now)
+        self.assertIsNotNone(restarted.request('lyric')[1])
+        self.assertEqual(len(self.session.calls), 2)
+        self.now += 1
+        self.assertIsNone(restarted.request('lyric')[1])
+        self.assertEqual(len(self.session.calls), 3)
+
     def test_retry_after_accepts_http_date(self):
         self.session.response = Response(429, headers={'Retry-After': formatdate(self.now + 90, usegmt=True)})
         self.client.request('search')

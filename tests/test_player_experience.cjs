@@ -185,6 +185,32 @@ test('the pause control cancels a pending automatic retry without restarting pla
     assert.equal(c.retryTimers().length, 1);
 });
 
+test('the play control cancels a pending connection and ignores its late response', async () => {
+    const c = automaticFixture();
+    c.hasRealLyrics = () => false;
+    load(c, 'function togglePlayPause(', 'function setPlaybackError(');
+    let finishLookup;
+    c.loadOnlineSongInfo = () => new Promise(resolve => { finishLookup = resolve; });
+    let starts = 0;
+    c.startPlaybackWithLeveling = async () => { starts++; return true; };
+    const pending = c.playSong('b', { keepQueue: true, seekTime: 21 });
+    const controller = c.playbackState.playController;
+    c.audio.currentTime = 0;
+    c.togglePlayPause();
+    assert.equal(controller.signal.aborted, true);
+    assert.equal(c.state.isLoading, false);
+    assert.equal(c.state.isPlaying, false);
+    assert.equal(c.state.currentSong.id, 'b');
+    assert.equal(c.state.resumeTime, 21);
+    assert.equal(c.state.currentSong.lyrics_status, 'idle');
+    assert.equal(c.playbackState.autoAdvance, null);
+    finishLookup({ song: c.state.currentSong, audioUrl: '/late.mp3' });
+    await pending;
+    assert.equal(starts, 0);
+    assert.equal(c.retryTimers().length, 0);
+    assert.equal(c.state.playbackError, '');
+});
+
 test('consecutive failures stop after one pass through the queue, in sequence, shuffle and repeat modes', async () => {
     for (const mode of ['sequence', 'shuffle', 'repeat']) {
         const c = automaticFixture();

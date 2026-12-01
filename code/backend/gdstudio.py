@@ -76,6 +76,7 @@ class GDStudioClient:
             db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, blocked INTEGER NOT NULL, cooldown REAL NOT NULL)')
             db.execute('INSERT OR IGNORE INTO state VALUES (1, 0, 0)')
             db.execute('CREATE TABLE IF NOT EXISTS restriction (id INTEGER PRIMARY KEY, at REAL NOT NULL, reason TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS lyric_cooldown (id INTEGER PRIMARY KEY, until REAL NOT NULL)')
 
     def _record_restriction(self, db, reason):
         db.execute('INSERT OR REPLACE INTO restriction VALUES (1, ?, ?)', (self.clock(), reason))
@@ -138,6 +139,10 @@ class GDStudioClient:
                 return None, 'GD 音乐台已拒绝访问：%s；请确认限制解除后手动恢复' % reason
             if cooldown > now:
                 return None, 'GD 音乐台请求受限，请稍后重试'
+            if kind == 'lyric':
+                retry_at = db.execute('SELECT until FROM lyric_cooldown WHERE id=1').fetchone()
+                if retry_at and retry_at[0] > now:
+                    return None, 'GD 音乐台歌词服务要求稍后重试'
             if count >= (25 if background else 30 if kind == 'pic' else 45):
                 return None, 'GD 音乐台请求频率已达安全上限，请约 2 分钟后重试'
             remaining = deadline - time.monotonic() if deadline is not None else 12
@@ -153,6 +158,11 @@ class GDStudioClient:
                 stage = 'http_%s' % response.status_code
                 if 500 <= response.status_code <= 599:
                     logging.getLogger(__name__).warning('GD 音乐台 %s 接口响应 HTTP %s', kind, response.status_code)
+                    if kind == 'lyric' and response.status_code == 503 and response.headers.get('Retry-After'):
+                        current_time = self.clock()
+                        retry_at = current_time + retry_seconds(response.headers['Retry-After'], current_time)
+                        db.execute('INSERT OR REPLACE INTO lyric_cooldown VALUES (1, ?)', (retry_at,))
+                        return None, 'GD 音乐台歌词服务要求稍后重试'
                     if kind == 'search':
                         self.search_server_error = True
                         return None, 'GD 音乐台搜索服务暂时不可用，请稍后重试。'

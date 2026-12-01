@@ -16,6 +16,12 @@ class GDIntegrationTests(unittest.TestCase):
         app._gd_page_cache.clear()
         app._playback_cache.clear()
         app._gd_covers.clear()
+        app._lyrics_cache.clear()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        patcher = patch.object(app, 'LYRICS_CACHE_FILE', str(Path(temp.name) / 'lyrics.json'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.item = {'id': '123', 'name': '歌', 'artist': ['歌手'], 'album': '专辑',
                      'pic_id': '456', 'lyric_id': '123', 'source': 'netease'}
 
