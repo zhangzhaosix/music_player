@@ -66,13 +66,37 @@ class GDIntegrationTests(unittest.TestCase):
     def test_temporary_address_failure_keeps_original_error_and_skips_search(self):
         client = app.app.test_client()
         for message, code in [('GD 音乐台暂时不可用，请稍后重试', 'source_temporary'),
-                              ('GD 音乐台请求受限，请稍后重试', 'source_restricted')]:
+                              ('GD 音乐台拒绝访问', 'source_restricted')]:
             with patch.object(app.gd_client, 'request', return_value=(None, message)) as upstream:
                 result = client.get('/api/song-info', query_string={
                     'url': 'https://music.163.com/#/song?id=123', 'title': '歌', 'artist': '歌手', 'playback_only': 1,
                 })
             self.assertEqual(result.json, {'error': message, 'error_code': code})
             self.assertEqual([call.args[0] for call in upstream.call_args_list], ['url'])
+
+    def test_cover_429_reports_remaining_playback_cooldown(self):
+        now = 1000
+        with tempfile.TemporaryDirectory() as directory:
+            gd = app.GDStudioClient(str(Path(directory) / 'gd.sqlite'), clock=lambda: now)
+            with patch.object(app, 'gd_client', gd), patch.object(gd.session, 'get') as upstream:
+                upstream.return_value.status_code = 429
+                upstream.return_value.headers = {'Retry-After': '10'}
+                client = app.app.test_client()
+                cover = client.get('/api/gd-cover/456')
+                self.addCleanup(cover.close)
+                now += 4
+                query = {'url': 'qjjlb://netease?id=123', 'playback_only': 1}
+                result = client.get('/api/song-info', query_string=query)
+                self.assertEqual(result.json['cooldown_ms'], 6000)
+                self.assertEqual(result.json['error_code'], 'source_restricted')
+                upstream.assert_called_once()
+
+                now += 6
+                upstream.return_value.status_code = 200
+                upstream.return_value.text = json.dumps({'url': 'https://example.com/song.mp3'})
+                result = client.get('/api/song-info', query_string=query)
+                self.assertEqual(result.json['mp3_url'], 'https://example.com/song.mp3')
+                self.assertEqual(upstream.call_count, 2)
 
     def test_live_backup_requires_same_album_and_full_artist_credits(self):
         item = {**self.item, 'id': 'backup', 'name': '歌（现场）', 'album': '同一场公演'}
@@ -252,7 +276,7 @@ class GDIntegrationTests(unittest.TestCase):
                 gd.block()
                 self.assertEqual(app.app.test_client().get('/api/proxy-stream', query_string={'url': url}).status_code, 503)
                 gd.resume()
-                gd.cooldown('120')
+                gd.cooldown('120', 'audio.example')
                 self.assertEqual(app.app.test_client().get('/api/proxy-stream', query_string={'url': url}).status_code, 503)
                 session.assert_not_called()
 
@@ -260,6 +284,7 @@ class GDIntegrationTests(unittest.TestCase):
         class Response:
             status_code = 429
             headers = {'Retry-After': '120'}
+            url = 'https://cdn.example/limited.mp3?signed=example'
             def close(self):
                 pass
         class Session:
@@ -271,7 +296,7 @@ class GDIntegrationTests(unittest.TestCase):
         with patch.object(app, 'get_stream_session', return_value=Session()), patch.object(app.gd_client, 'cooldown') as cooldown:
             response = app.app.test_client().get('/api/proxy-stream', query_string={'url': url})
         self.assertEqual(response.status_code, 502)
-        cooldown.assert_called_once_with('120')
+        cooldown.assert_called_once_with('120', 'cdn.example')
 
     def test_audio_captcha_stops_followup_requests(self):
         class Response:

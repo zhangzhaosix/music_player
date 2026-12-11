@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
 from flask import Flask, render_template, request, jsonify, send_from_directory, Response, stream_with_context, redirect
 from audio_analysis import AudioAnalysis, MIMES, MAX_AUDIO_BYTES, probe_audio
-from gdstudio import GDStudioClient, process_lock
+from gdstudio import COOLDOWN_MESSAGE, GDStudioClient, process_lock
 
 # 配置
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -493,6 +493,15 @@ def playback_error_code(error):
     if any(marker in str(error or '') for marker in ('暂无可确认', '手动确认版本')):
         return 'source_unmatched'
     return 'source_unavailable' if is_unavailable_source_error(error) or error == 'GD 音乐台未提供播放地址' else 'source_temporary'
+
+
+def song_info_error(message, code, playback_only):
+    data = {'error': message, 'error_code': code}
+    if playback_only and message == COOLDOWN_MESSAGE:
+        remaining_ms = gd_client.cooldown_remaining_ms()
+        if remaining_ms is not None:
+            data['cooldown_ms'] = remaining_ms
+    return jsonify(data), 502
 
 
 def search_qjjlb(keyword, source_limit=DEFAULT_SOURCE_LIMIT):
@@ -1592,7 +1601,7 @@ def api_song_info():
         return jsonify(info)
 
     if not (fallback_only or legacy or playback_error_code(err) == 'source_unavailable'):
-        return jsonify({'error': err or '无法获取歌曲详情', 'error_code': playback_error_code(err)}), 502
+        return song_info_error(err or '无法获取歌曲详情', playback_error_code(err), playback_only)
 
     if title and artist:
         fallback_info, fallback_err = resolve_favorite_song_info({
@@ -1618,10 +1627,10 @@ def api_song_info():
         code = playback_error_code(message)
         if code == 'source_unmatched' and playback_error_code(err) == 'source_unavailable':
             code = 'source_unavailable'
-        return jsonify({'error': message, 'error_code': code}), 502
+        return song_info_error(message, code, playback_only)
 
     if err:
-        return jsonify({'error': err, 'error_code': playback_error_code(err)}), 502
+        return song_info_error(err, playback_error_code(err), playback_only)
     return jsonify(info)
 
 
@@ -1740,7 +1749,8 @@ def api_proxy_stream():
             if req.status_code == 403:
                 gd_client.block('音频服务器 %s 返回 HTTP 403' % urllib.parse.urlparse(mp3_url).hostname)
             else:
-                gd_client.cooldown(req.headers.get('Retry-After', ''))
+                audio_host = urllib.parse.urlparse(req.url or mp3_url).hostname or ''
+                gd_client.cooldown(req.headers.get('Retry-After', ''), audio_host)
             req.close()
             return jsonify({'error': '音源拒绝访问或请求受限，请稍后手动处理'}), 502
         if req.status_code in (404, 410, 416):

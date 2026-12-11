@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -55,6 +56,10 @@ class GDStudioClientTests(unittest.TestCase):
     def test_429_respects_retry_after(self):
         self.session.response = Response(429, headers={'Retry-After': '120'})
         self.assertIsNotNone(self.client.request('search')[1])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                'SELECT at, source, target, retry_after, window_count, cooldown_until FROM last_429'
+            ).fetchone(), (1000, 'api', 'search', '120', 1, 1120))
         self.session.response = Response()
         self.now += 119
         self.assertIsNotNone(self.client.request('lyric')[1])

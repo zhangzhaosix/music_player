@@ -96,6 +96,28 @@ test('updating play icons preserves song cover images', () => {
     assert.equal(button.image, image);
 });
 
+test('GD covers request their real source once after entering the viewport', () => {
+    const from = source.indexOf('const songCoverObserver =');
+    const to = source.indexOf('function replaceSongRows(', from);
+    let notify;
+    const unobserved = [];
+    const c = vm.createContext({
+        IntersectionObserver: class {
+            constructor(callback) { notify = callback; }
+            unobserve(image) { unobserved.push(image); }
+        },
+    });
+    vm.runInContext(source.slice(from, to), c);
+    const image = { src: '/static/player-illustration.png', dataset: { gdCover: '/api/gd-cover/123' }, isConnected: true };
+    const entry = { target: image, isIntersecting: true, intersectionRatio: 0 };
+    notify([entry]);
+    assert.equal(image.src, '/static/player-illustration.png');
+    const visible = { ...entry, intersectionRatio: 0.5 };
+    notify([visible, visible]);
+    assert.equal(image.src, '/api/gd-cover/123');
+    assert.deepEqual(unobserved, [image]);
+});
+
 test('locate button follows the current song after the first search queue is created', () => {
     const song = { id: 'first', title: 'First' };
     const nodes = { queueSummary: {}, locatePlayingBtn: {}, queueSongs: {} };

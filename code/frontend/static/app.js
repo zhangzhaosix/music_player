@@ -100,6 +100,7 @@ const playbackState = {
     prefetchToken: 0,
     seekFeedbackTimer: null,
     bufferingTimer: null,
+    cooldownTimer: null,
     autoAdvance: null,
 };
 const LEVELING_TIMEOUT_MS = 2500;
@@ -456,17 +457,18 @@ function syncImmersivePlayerUI() {
     const song = state.currentSong;
     const waitingForNetwork = playbackState.autoAdvance?.waitingForNetwork;
     const waitingToRetry = waitingForNetwork || playbackState.autoAdvance?.timer != null;
+    const waitingForCooldown = playbackState.cooldownTimer != null;
     const title = song ? (song.title || '未知歌曲') : '暂未选择歌曲';
     const artist = song ? (song.artist || '未知歌手') : '';
 
     document.body.classList.toggle('is-playing', state.isPlaying);
     playerBar.classList.toggle('is-flowing', state.isPlaying && !state.isBuffering && !state.isLoading);
-    const status = waitingForNetwork ? '等待网络恢复…' : waitingToRetry ? '正在恢复播放…' : state.playbackError ? '播放遇到问题' : state.isLoading ? '正在连接…' : state.isBuffering ? '正在缓冲…' : (state.isPlaying ? '正在播放' : (song ? '已暂停' : '等待播放'));
+    const status = waitingForCooldown ? '等待音源恢复…' : waitingForNetwork ? '等待网络恢复…' : waitingToRetry ? '正在恢复播放…' : state.playbackError ? '播放遇到问题' : state.isLoading ? '正在连接…' : state.isBuffering ? '正在缓冲…' : (state.isPlaying ? '正在播放' : (song ? '已暂停' : '等待播放'));
     if (vinylState && vinylState.textContent !== status) vinylState.textContent = status;
     const playbackNotice = $('playbackNotice');
-    playbackNotice.hidden = !state.playbackError;
+    playbackNotice.hidden = !state.playbackError && !waitingForCooldown;
     playbackNotice.classList.toggle('has-error', Boolean(state.playbackError));
-    const message = state.playbackError;
+    const message = waitingForCooldown ? 'GD 音源暂时限流，等待结束后可再次点击播放。' : state.playbackError;
     if ($('playbackMessage').textContent !== message) $('playbackMessage').textContent = message;
     $('retryPlaybackBtn').hidden = !state.playbackError;
     favoriteCurrentBtn.hidden = !song;
@@ -1314,11 +1316,27 @@ function renderDownloads() {
 
 // ─── 构建歌曲项 HTML ────────────────────────────────────
 
+const songCoverObserver = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+    for (const { target, isIntersecting, intersectionRatio } of entries) {
+        const coverUrl = target.dataset.gdCover;
+        if (!coverUrl || !isIntersecting || intersectionRatio <= 0 || !target.isConnected) continue;
+        songCoverObserver.unobserve(target);
+        target.src = coverUrl;
+        delete target.dataset.gdCover;
+    }
+}, { threshold: 0.01 });
+
 function replaceSongRows(container, html, fallback = null) {
     const focused = document.activeElement;
     const row = container.contains(focused) ? focused.closest('.song-item') : null;
     const index = row ? Array.from(container.querySelectorAll('.song-item')).indexOf(row) : -1;
+    if (songCoverObserver) {
+        container.querySelectorAll('img[data-gd-cover]').forEach(image => songCoverObserver.unobserve(image));
+    }
     container.innerHTML = html;
+    if (songCoverObserver) {
+        container.querySelectorAll('img[data-gd-cover]').forEach(image => songCoverObserver.observe(image));
+    }
     if (!row) return;
     const rows = Array.from(container.querySelectorAll('.song-item'));
     const next = rows.find(item => item.dataset.songId === row.dataset.songId) || rows[Math.min(index, rows.length - 1)];
@@ -1345,10 +1363,15 @@ function buildSongItem(song, options = {}) {
     const selectAction = `toggleSongSelection(${id})`;
     const playLabel = isPlaying && state.isPlaying ? '暂停' : '播放';
     const playingClass = isPlaying ? 'playing-now' : '';
+    const defaultCover = '/static/player-illustration.png';
+    const coverUrl = String(song.cover_url || defaultCover);
+    const coverAttributes = typeof IntersectionObserver !== 'undefined' && coverUrl.startsWith('/api/gd-cover/')
+        ? `src="${defaultCover}" data-gd-cover="${escapeHtml(coverUrl)}"`
+        : `loading="lazy" src="${escapeHtml(coverUrl)}"`;
     return `
         <div class="song-item ${playingClass}${isSelected ? ' selected' : ''}" data-song-id="${escapeHtml(song.id)}">
             ${hideSelectBtn ? '' : `<button class="song-select-btn${isSelected ? ' selected' : ''}" ${state.isDeletingDownloads ? 'disabled' : ''} onclick="${selectAction}" aria-label="选择 ${escapeHtml(song.title || '歌曲')}" aria-pressed="${isSelected ? 'true' : 'false'}">${ICON.check}</button>`}
-            <button class="play-btn-item song-cover ${isPlaying ? 'playing' : ''}" onclick="${playAction}" title="${isPlaying && state.isPlaying ? '暂停' : '播放'}" aria-label="${isPlaying && state.isPlaying ? '暂停' : '播放'} ${escapeHtml(song.title)}">${song.cover_url || options.fromSearch ? `<img loading="lazy" src="${escapeHtml(song.cover_url || '/static/player-illustration.png')}" alt="" onerror="this.onerror=null;this.src='/static/player-illustration.png'">` : ''}${playIcon}</button>
+            <button class="play-btn-item song-cover ${isPlaying ? 'playing' : ''}" onclick="${playAction}" title="${isPlaying && state.isPlaying ? '暂停' : '播放'}" aria-label="${isPlaying && state.isPlaying ? '暂停' : '播放'} ${escapeHtml(song.title)}">${song.cover_url || options.fromSearch ? `<img ${coverAttributes} alt="" onerror="this.onerror=null;this.src='/static/player-illustration.png'">` : ''}${playIcon}</button>
             <button class="song-info" onclick="${hideSelectBtn ? '' : `state.isBatchMode ? ${selectAction} : `}${playAction}" aria-label="${!hideSelectBtn && state.isBatchMode ? '选择' : playLabel} ${escapeHtml(song.title)}">
                 <span class="song-title" title="${escapeHtml(song.title || '未知歌曲')}">${escapeHtml(song.title || '未知歌曲')}</span>
                 <span class="song-artist" title="${escapeHtml(songDescription(song))}">${escapeHtml(songDescription(song))}</span>
@@ -1754,6 +1777,9 @@ async function playSong(songId, { keepQueue = false, force = false, seekTime = 0
     const playToken = ++playbackState.playToken;
     playbackState.sourceErrorCode = '';
     playbackState.sourceMessage = '';
+    playbackState.sourceCooldownMs = null;
+    clearTimeout(playbackState.cooldownTimer);
+    playbackState.cooldownTimer = null;
     playbackState.autoplayBlocked = false;
     playbackState.prefetchToken += 1;
     clearTimeout(playbackState.bufferingTimer);
@@ -1871,7 +1897,8 @@ async function playSong(songId, { keepQueue = false, force = false, seekTime = 0
         void prefetchNextSong();
     } finally {
         clearTimeout(startupTimer);
-        if (playToken === playbackState.playToken && state.playbackError && state.currentSong?.lyrics_status === 'loading') {
+        if (playToken === playbackState.playToken && (state.playbackError || Number.isInteger(playbackState.sourceCooldownMs))
+            && state.currentSong?.lyrics_status === 'loading') {
             state.currentSong.lyrics_status = 'source_error';
             syncImmersivePlayerUI();
         }
@@ -2022,6 +2049,7 @@ async function fetchOnlineSongInfo(songUrl, song = null, options = {}) {
             if (playbackOnly && signal && !signal.aborted) {
                 playbackState.sourceErrorCode = data.error_code || 'source_temporary';
                 playbackState.sourceMessage = data.error || '';
+                playbackState.sourceCooldownMs = data.cooldown_ms;
                 if ($('gdResumeBtn') && /拒绝访问|要求验证/.test(data.error || '')) $('gdResumeBtn').hidden = false;
             }
             const unavailable = playbackOnly && data.error_code === 'source_unavailable' && !signal?.aborted;
@@ -2300,6 +2328,17 @@ function setPlaybackError(message) {
     updatePlayButtons();
     if (playbackState.sourceErrorCode === 'source_restricted' || playbackState.autoplayBlocked) {
         cancelAutomaticPlayback();
+        const cooldownMs = playbackState.sourceCooldownMs;
+        if (!playbackState.autoplayBlocked && Number.isInteger(cooldownMs) && cooldownMs >= 0 && cooldownMs <= 2147483647) {
+            state.playbackError = '';
+            clearTimeout(playbackState.cooldownTimer);
+            playbackState.cooldownTimer = cooldownMs === 0 ? null : window.setTimeout(() => {
+                playbackState.cooldownTimer = null;
+                syncImmersivePlayerUI();
+            }, cooldownMs);
+            syncImmersivePlayerUI();
+            return;
+        }
     } else if (scheduleAutomaticPlaybackRetry()) {
         syncImmersivePlayerUI();
         return;

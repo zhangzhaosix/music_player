@@ -14,6 +14,7 @@ from email.utils import parsedate_to_datetime
 import requests
 
 API_URL = 'https://music-api.gdstudio.xyz/api.php'
+COOLDOWN_MESSAGE = 'GD 音乐台请求受限，请稍后重试'
 
 
 def retry_seconds(value, now):
@@ -77,6 +78,10 @@ class GDStudioClient:
             db.execute('INSERT OR IGNORE INTO state VALUES (1, 0, 0)')
             db.execute('CREATE TABLE IF NOT EXISTS restriction (id INTEGER PRIMARY KEY, at REAL NOT NULL, reason TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS lyric_cooldown (id INTEGER PRIMARY KEY, until REAL NOT NULL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS last_429 (
+                id INTEGER PRIMARY KEY, at REAL NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL,
+                retry_after TEXT NOT NULL, window_count INTEGER NOT NULL, cooldown_until REAL NOT NULL
+            )''')
 
     def _record_restriction(self, db, reason):
         db.execute('INSERT OR REPLACE INTO restriction VALUES (1, ?, ?)', (self.clock(), reason))
@@ -91,10 +96,18 @@ class GDStudioClient:
             db.execute('UPDATE state SET blocked=1 WHERE id=1')
             self._record_restriction(db, reason)
 
-    def cooldown(self, retry_after):
-        seconds = retry_seconds(retry_after, self.clock())
+    def cooldown(self, retry_after, audio_host):
         with self.lock, process_lock(self.state_file + '.lock'), closing(sqlite3.connect(self.state_file)) as db, db:
-            db.execute('UPDATE state SET cooldown=MAX(cooldown, ?) WHERE id=1', (self.clock() + max(1, seconds),))
+            self._record_429(db, 'audio', audio_host, retry_after)
+
+    def _record_429(self, db, source, target, retry_after):
+        now = self.clock()
+        until = now + retry_seconds(retry_after, now)
+        db.execute('UPDATE state SET cooldown=MAX(cooldown, ?) WHERE id=1', (until,))
+        cooldown = db.execute('SELECT cooldown FROM state WHERE id=1').fetchone()[0]
+        count = db.execute('SELECT COUNT(*) FROM requests WHERE at > ?', (now - 300,)).fetchone()[0]
+        db.execute('INSERT OR REPLACE INTO last_429 VALUES (1, ?, ?, ?, ?, ?, ?)',
+                   (now, source, target, retry_after[:120], count, cooldown))
 
     def access_error(self):
         try:
@@ -103,10 +116,18 @@ class GDStudioClient:
                 if blocked:
                     return 'GD 音乐台已拒绝访问，请确认限制解除后手动恢复'
                 if cooldown > self.clock():
-                    return 'GD 音乐台请求受限，请稍后重试'
+                    return COOLDOWN_MESSAGE
         except (OSError, sqlite3.Error):
             return 'GD 音乐台请求队列不可用，请稍后重试'
         return None
+
+    def cooldown_remaining_ms(self):
+        try:
+            with closing(sqlite3.connect(self.state_file, timeout=1)) as db:
+                until = db.execute('SELECT cooldown FROM state WHERE id=1').fetchone()[0]
+                return math.ceil(max(0, until - self.clock()) * 1000)
+        except (OSError, sqlite3.Error, OverflowError):
+            return None
 
     def server_status(self):
         with self.status_lock:
@@ -138,7 +159,7 @@ class GDStudioClient:
                 reason = record[0] if record else '历史暂停记录（未记录触发原因）'
                 return None, 'GD 音乐台已拒绝访问：%s；请确认限制解除后手动恢复' % reason
             if cooldown > now:
-                return None, 'GD 音乐台请求受限，请稍后重试'
+                return None, COOLDOWN_MESSAGE
             if kind == 'lyric':
                 retry_at = db.execute('SELECT until FROM lyric_cooldown WHERE id=1').fetchone()
                 if retry_at and retry_at[0] > now:
@@ -172,9 +193,8 @@ class GDStudioClient:
                     self._record_restriction(db, 'GD 接口 %s 返回 HTTP 403' % kind)
                     return None, 'GD 音乐台拒绝访问，请确认限制解除后手动恢复'
                 if response.status_code == 429:
-                    seconds = retry_seconds(response.headers.get('Retry-After', ''), self.clock())
-                    db.execute('UPDATE state SET cooldown=MAX(cooldown, ?) WHERE id=1', (self.clock() + seconds,))
-                    return None, 'GD 音乐台请求受限，请稍后重试'
+                    self._record_429(db, 'api', kind, response.headers.get('Retry-After', ''))
+                    return None, COOLDOWN_MESSAGE
                 response.raise_for_status()
                 body = response.text
                 stage = 'decode'
