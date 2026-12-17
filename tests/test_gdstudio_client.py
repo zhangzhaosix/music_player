@@ -96,6 +96,21 @@ class GDStudioClientTests(unittest.TestCase):
         self.assertIsNone(restarted.request('lyric')[1])
         self.assertEqual(len(self.session.calls), 3)
 
+    def test_search_503_retry_after_applies_to_manual_search_and_status_probe(self):
+        self.session.response = Response(503, headers={'Retry-After': '20'})
+        self.assertIn('搜索服务暂时不可用', self.client.request('search')[1])
+        restarted = GDStudioClient(self.path, self.session, lambda: self.now)
+        self.now += 19
+        self.assertTrue(restarted.server_status())
+        self.assertIn('搜索服务暂时不可用', restarted.request('search')[1])
+        self.assertEqual(len(self.session.calls), 1)
+        self.session.response = Response()
+        self.assertIsNone(restarted.request('url')[1])
+        self.now += 1
+        self.assertIsNone(restarted.request('search')[1])
+        self.assertFalse(restarted.server_status())
+        self.assertEqual(len(self.session.calls), 3)
+
     def test_retry_after_accepts_http_date(self):
         self.session.response = Response(429, headers={'Retry-After': formatdate(self.now + 90, usegmt=True)})
         self.client.request('search')

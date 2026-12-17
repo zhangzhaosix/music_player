@@ -66,6 +66,38 @@ test('timeout keeps already received playable results and offers a retryable sta
     assert.equal(c.state.isSearching, false);
 });
 
+test('shows the upstream reason and keeps results for a failed retry of the same search', async () => {
+    const results = { setAttribute() {} };
+    const nodes = { searchMiniResults: results, searchStatus: {}, searchResultCount: {},
+        retrySearchBtn: {}, loadMoreSearchBtn: { setAttribute() {} } };
+    const message = 'GD 音乐台搜索服务暂时不可用，请稍后重试。';
+    let snapshot = { results: [], source_errors: { netease: message }, done: true };
+    const c = vm.createContext({
+        AbortController, AbortSignal, URLSearchParams, SEARCH_SOURCE_LIMIT: 20,
+        state: { pendingKeyword: '知我', searchResults: [{ id: 'old' }] },
+        searchInput: { value: '知我' },
+        $: key => nodes[key], document: {}, ICON: {}, escapeHtml: value => value,
+        syncCachedSongFlags() {}, rankSearchResults: songs => songs,
+        setSearchLoading(value) { c.state.isSearching = value; c.syncSearchPreview(); },
+        normalizeSearchText: value => value, buildSongItem: song => song.id,
+        replaceSongRows(node, markup) { node.innerHTML = markup; },
+        fetch: async () => new Response(JSON.stringify(snapshot)),
+    });
+    load(c, 'async function readSearchStream(', '// ─── 全部歌曲');
+    await c.doSearch();
+    assert.equal(c.state.searchResults[0].id, 'old');
+    assert.equal(nodes.searchStatus.textContent, message);
+    c.searchInput.value = '另一首';
+    await c.doSearch();
+    assert.equal(c.state.searchResults.length, 0);
+    assert.ok(results.innerHTML.includes(message));
+    assert.equal(nodes.retrySearchBtn.hidden, false);
+    snapshot = { results: [{ id: 'new' }], done: true };
+    await c.doSearch();
+    assert.equal(c.state.searchResults[0].id, 'new');
+    assert.equal(nodes.retrySearchBtn.hidden, true);
+});
+
 test('left search click captures its own queue while the right-hand library stays unchanged', () => {
     const c = vm.createContext({
         state: { currentTab: 'favorites', searchResults: [{ id: 'a' }, { id: 'b' }], queue: [], playHistory: [], favorites: [{ id: 'f' }] },

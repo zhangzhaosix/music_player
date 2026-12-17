@@ -1089,6 +1089,7 @@ async function doSearch(options = {}) {
     }
     if (state.isSearching && q === state.pendingKeyword) return;
     if (q !== state.pendingKeyword) state.searchResults = [];
+    const previousResults = state.searchResults;
     state.searchController?.abort();
     const controller = new AbortController();
     state.searchController = controller;
@@ -1113,7 +1114,9 @@ async function doSearch(options = {}) {
         await readSearchStream(response, snapshot => {
             if (controller !== state.searchController || controller.signal.aborted) return;
             if (snapshot.error) throw new Error(snapshot.error);
-            state.searchResults = rankSearchResults((snapshot.results || []).filter(song => !song.is_preview
+            const failed = Object.keys(snapshot.source_errors || {}).length > 0;
+            const candidates = failed && previousResults.length ? previousResults : snapshot.results || [];
+            state.searchResults = rankSearchResults(candidates.filter(song => !song.is_preview
                 && !(state.unavailableSources?.get(getSongIdentityKey(song) || song.id) > Date.now())), q);
             searchHasMore = snapshot.has_more ?? state.searchResults.length >= SEARCH_SOURCE_LIMIT;
             state.searchSourceErrors = snapshot.source_errors || {};
@@ -1209,10 +1212,11 @@ function syncSearchPreview() {
     results.setAttribute('aria-busy', String(state.isSearching && !state.searchResults.length));
     const partial = Object.keys(state.searchSourceErrors || {}).length > 0;
     const sourceMessage = Object.values(state.searchSourceErrors || {}).join('；');
+    const errorMessage = state.searchError || sourceMessage;
     if ($('gdResumeBtn') && /拒绝访问|要求验证/.test(`${state.searchError} ${sourceMessage}`)) $('gdResumeBtn').hidden = false;
     const statusText = state.isSearching
         ? (state.searchResults.length ? '正在搜索…' : '正在搜索音源…')
-        : state.searchError || (partial ? sourceMessage : state.lastSearchKeyword ? (state.searchResults.length ? `“${state.lastSearchKeyword}”的搜索结果` : '没有找到匹配歌曲') : '');
+        : errorMessage || (state.lastSearchKeyword ? (state.searchResults.length ? `“${state.lastSearchKeyword}”的搜索结果` : '没有找到匹配歌曲') : '');
     if (status.textContent !== statusText) status.textContent = statusText;
     const searchTokens = normalizeSearchText(state.lastSearchKeyword || state.pendingKeyword).split(' ').filter(Boolean);
     let previousMatch;
@@ -1226,7 +1230,7 @@ function syncSearchPreview() {
             return heading + buildSongItem(song, { hideSelectBtn: true, fromSearch: true });
         }).join('')
         : state.isSearching ? `<div class="loading">${ICON.loader}正在搜索…</div>`
-        : `<div class="empty-state">${state.searchError || partial ? ICON.alert : ICON.musicNote}<p>${escapeHtml(state.searchError || (partial ? '暂时无法连接搜索来源' : state.lastSearchKeyword ? '没有找到可播放的完整版' : '输入歌名或歌手开始搜索。'))}</p>${state.lastSearchKeyword && !state.searchError && !partial ? '<p class="hint">试试其他歌名或歌手。</p>' : ''}</div>`;
+        : `<div class="empty-state">${errorMessage ? ICON.alert : ICON.musicNote}<p>${escapeHtml(errorMessage || (state.lastSearchKeyword ? '没有找到可播放的完整版' : '输入歌名或歌手开始搜索。'))}</p>${state.lastSearchKeyword && !errorMessage ? '<p class="hint">试试其他歌名或歌手。</p>' : ''}</div>`;
     if (results.renderedMarkup !== markup) {
         replaceSongRows(results, markup, searchInput);
         results.renderedMarkup = markup;

@@ -15,6 +15,7 @@ import requests
 
 API_URL = 'https://music-api.gdstudio.xyz/api.php'
 COOLDOWN_MESSAGE = 'GD 音乐台请求受限，请稍后重试'
+SEARCH_UNAVAILABLE_MESSAGE = 'GD 音乐台搜索服务暂时不可用，请稍后重试。'
 
 
 def retry_seconds(value, now):
@@ -78,6 +79,7 @@ class GDStudioClient:
             db.execute('INSERT OR IGNORE INTO state VALUES (1, 0, 0)')
             db.execute('CREATE TABLE IF NOT EXISTS restriction (id INTEGER PRIMARY KEY, at REAL NOT NULL, reason TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS lyric_cooldown (id INTEGER PRIMARY KEY, until REAL NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS search_cooldown (id INTEGER PRIMARY KEY, until REAL NOT NULL)')
             db.execute('''CREATE TABLE IF NOT EXISTS last_429 (
                 id INTEGER PRIMARY KEY, at REAL NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL,
                 retry_after TEXT NOT NULL, window_count INTEGER NOT NULL, cooldown_until REAL NOT NULL
@@ -160,6 +162,11 @@ class GDStudioClient:
                 return None, 'GD 音乐台已拒绝访问：%s；请确认限制解除后手动恢复' % reason
             if cooldown > now:
                 return None, COOLDOWN_MESSAGE
+            if kind == 'search':
+                retry_at = db.execute('SELECT until FROM search_cooldown WHERE id=1').fetchone()
+                if retry_at and retry_at[0] > now:
+                    self.search_server_error = True
+                    return None, SEARCH_UNAVAILABLE_MESSAGE
             if kind == 'lyric':
                 retry_at = db.execute('SELECT until FROM lyric_cooldown WHERE id=1').fetchone()
                 if retry_at and retry_at[0] > now:
@@ -190,7 +197,12 @@ class GDStudioClient:
                         return None, 'GD 音乐台歌词服务要求稍后重试'
                     if kind == 'search':
                         self.search_server_error = True
-                        return None, 'GD 音乐台搜索服务暂时不可用，请稍后重试。'
+                        retry_after = response.headers.get('Retry-After')
+                        if response.status_code == 503 and retry_after:
+                            current_time = self.clock()
+                            retry_at = current_time + retry_seconds(retry_after, current_time)
+                            db.execute('INSERT OR REPLACE INTO search_cooldown VALUES (1, ?)', (retry_at,))
+                        return None, SEARCH_UNAVAILABLE_MESSAGE
                     return None, 'GD 音乐台的服务器端出现问题，请稍后重试。'
                 if response.status_code == 403:
                     db.execute('UPDATE state SET blocked=1 WHERE id=1')
