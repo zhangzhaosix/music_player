@@ -153,7 +153,6 @@ class GDStudioClient:
             now = self.clock()
             blocked, cooldown = db.execute('SELECT blocked, cooldown FROM state WHERE id=1').fetchone()
             db.execute('DELETE FROM requests WHERE at <= ?', (now - 300,))
-            count = db.execute('SELECT COUNT(*) FROM requests').fetchone()[0]
             if blocked:
                 record = db.execute('SELECT reason FROM restriction WHERE id=1').fetchone()
                 reason = record[0] if record else '历史暂停记录（未记录触发原因）'
@@ -164,8 +163,14 @@ class GDStudioClient:
                 retry_at = db.execute('SELECT until FROM lyric_cooldown WHERE id=1').fetchone()
                 if retry_at and retry_at[0] > now:
                     return None, 'GD 音乐台歌词服务要求稍后重试'
-            if count >= (25 if background else 30 if kind == 'pic' else 45):
-                return None, 'GD 音乐台请求频率已达安全上限，请约 2 分钟后重试'
+            # 封面和后台任务提前限频，为搜索和点播保留请求额度。
+            limits = (2, 5, 25) if background else (3, 7, 30) if kind == 'pic' else (5, 10, 45)
+            request_times = [at for (at,) in db.execute('SELECT at FROM requests ORDER BY at')]
+            wait = max((request_times[-limit] + window - now
+                        for window, limit in zip((10, 60, 300), limits)
+                        if len(request_times) >= limit), default=0)
+            if wait > 0:
+                return None, 'GD 音乐台请求频率已达安全上限，请 %d 秒后重试' % math.ceil(wait)
             remaining = deadline - time.monotonic() if deadline is not None else 12
             if remaining < 0.1:
                 raise TimeoutError

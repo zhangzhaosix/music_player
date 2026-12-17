@@ -44,14 +44,33 @@ class GDStudioClientTests(unittest.TestCase):
         self.client = GDStudioClient(self.path, self.session, lambda: self.now)
 
     def test_rate_limit_is_shared_and_survives_restart(self):
-        for _ in range(45):
-            self.assertIsNone(self.client.request('search', name='x')[1])
+        for kind in ('pic', 'lyric', 'search', 'url', 'search'):
+            self.assertIsNone(self.client.request(kind)[1])
         other = GDStudioClient(self.path, self.session, lambda: self.now)
-        self.assertIn('约 2 分钟后重试', other.request('url', id='1')[1])
-        self.assertEqual(len(self.session.calls), 45)
-        self.now += 301
-        self.assertIsNone(other.request('url', id='1')[1])
+        self.assertIn('10 秒后重试', other.request('url')[1])
+        self.now += 9.5
+        self.assertIn('1 秒后重试', other.request('url')[1])
+        self.assertEqual(len(self.session.calls), 5)
+        self.now += 0.5
+        for _ in range(5):
+            self.assertIsNone(other.request('url')[1])
+        self.assertIn('50 秒后重试', self.client.request('search')[1])
+        self.now += 49.5
+        self.assertIn('1 秒后重试', self.client.request('search')[1])
+        self.assertEqual(len(self.session.calls), 10)
+        self.now += 0.5
+        self.assertIsNone(self.client.request('url')[1])
         self.assertEqual(self.session.calls[-1][1]['params']['source'], 'netease')
+
+    def test_five_minute_limit_still_applies(self):
+        for _ in range(9):
+            for _ in range(5):
+                self.assertIsNone(self.client.request('search')[1])
+            self.now += 30
+        self.assertIn('30 秒后重试', self.client.request('url')[1])
+        self.assertEqual(len(self.session.calls), 45)
+        self.now += 30
+        self.assertIsNone(self.client.request('url')[1])
 
     def test_429_respects_retry_after(self):
         self.session.response = Response(429, headers={'Retry-After': '120'})
@@ -144,9 +163,18 @@ class GDStudioClientTests(unittest.TestCase):
         self.assertIn('拒绝', second_result[0][1])
 
     def test_background_reserves_capacity_for_foreground(self):
-        for _ in range(25):
+        for _ in range(2):
             self.assertIsNone(self.client.request('search', background=True)[1])
-        self.assertIn('上限', self.client.request('search', background=True)[1])
+        self.assertIn('10 秒后重试', self.client.request('search', background=True)[1])
+        self.assertIsNone(self.client.request('pic')[1])
+        self.assertIn('10 秒后重试', self.client.request('pic')[1])
+        self.assertIsNone(self.client.request('search')[1])
+        self.assertIsNone(self.client.request('url')[1])
+        self.now += 10
+        self.assertIn('50 秒后重试', self.client.request('search', background=True)[1])
+        for _ in range(2):
+            self.assertIsNone(self.client.request('pic')[1])
+        self.assertIn('50 秒后重试', self.client.request('pic')[1])
         self.assertIsNone(self.client.request('url')[1])
 
     def test_playback_deadline_expires_in_queue_without_dispatching_a_request(self):
@@ -198,6 +226,7 @@ class GDStudioClientTests(unittest.TestCase):
             self.assertFalse(self.client.server_status())
 
         self.assertIn('搜索服务', self.client.request('search')[1])
+        self.now += 10
         for kind, body in (('pic', '{"url":"https://example.com/cover.png"}'),
                            ('lyric', '{"lyric":"[00:01]lyrics"}'),
                            ('url', '{"url":"https://example.com/song.mp3"}')):
