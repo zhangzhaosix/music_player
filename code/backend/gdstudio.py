@@ -138,15 +138,16 @@ class GDStudioClient:
             return self.search_server_error
 
     def request(self, kind, *, background=False, deadline=None, **params):
+        # background 由既有调用方传入，所有请求共用同一配额。
         try:
-            return self._request(kind, background=background, deadline=deadline, **params)
+            return self._request(kind, deadline=deadline, **params)
         except TimeoutError:
             return None, 'GD 音乐台连接超时，请稍后重试'
         except (OSError, sqlite3.Error) as exc:
             logging.getLogger(__name__).warning('GD 音乐台请求队列不可用 error=%s', type(exc).__name__)
             return None, 'GD 音乐台请求繁忙，请稍后重试'
 
-    def _request(self, kind, *, background=False, deadline=None, **params):
+    def _request(self, kind, *, deadline=None, **params):
         started = self.clock()
         with process_lock(self.state_file + '.lock', deadline), closing(sqlite3.connect(self.state_file, timeout=5)) as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -163,11 +164,9 @@ class GDStudioClient:
                 retry_at = db.execute('SELECT until FROM lyric_cooldown WHERE id=1').fetchone()
                 if retry_at and retry_at[0] > now:
                     return None, 'GD 音乐台歌词服务要求稍后重试'
-            # 封面和后台任务提前限频，为搜索和点播保留请求额度。
-            limits = (2, 5, 25) if background else (3, 7, 30) if kind == 'pic' else (5, 10, 45)
             request_times = [at for (at,) in db.execute('SELECT at FROM requests ORDER BY at')]
             wait = max((request_times[-limit] + window - now
-                        for window, limit in zip((10, 60, 300), limits)
+                        for window, limit in ((10, 5), (60, 10))
                         if len(request_times) >= limit), default=0)
             if wait > 0:
                 return None, 'GD 音乐台请求频率已达安全上限，请 %d 秒后重试' % math.ceil(wait)

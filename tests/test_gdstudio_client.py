@@ -62,15 +62,12 @@ class GDStudioClientTests(unittest.TestCase):
         self.assertIsNone(self.client.request('url')[1])
         self.assertEqual(self.session.calls[-1][1]['params']['source'], 'netease')
 
-    def test_five_minute_limit_still_applies(self):
-        for _ in range(9):
+    def test_short_windows_allow_fifty_requests_in_five_minutes(self):
+        for _ in range(10):
             for _ in range(5):
                 self.assertIsNone(self.client.request('search')[1])
             self.now += 30
-        self.assertIn('30 秒后重试', self.client.request('url')[1])
-        self.assertEqual(len(self.session.calls), 45)
-        self.now += 30
-        self.assertIsNone(self.client.request('url')[1])
+        self.assertEqual(len(self.session.calls), 50)
 
     def test_429_respects_retry_after(self):
         self.session.response = Response(429, headers={'Retry-After': '120'})
@@ -162,20 +159,15 @@ class GDStudioClientTests(unittest.TestCase):
         self.assertEqual(len(self.session.calls), 1)
         self.assertIn('拒绝', second_result[0][1])
 
-    def test_background_reserves_capacity_for_foreground(self):
-        for _ in range(2):
-            self.assertIsNone(self.client.request('search', background=True)[1])
-        self.assertIn('10 秒后重试', self.client.request('search', background=True)[1])
-        self.assertIsNone(self.client.request('pic')[1])
-        self.assertIn('10 秒后重试', self.client.request('pic')[1])
-        self.assertIsNone(self.client.request('search')[1])
-        self.assertIsNone(self.client.request('url')[1])
-        self.now += 10
-        self.assertIn('50 秒后重试', self.client.request('search', background=True)[1])
-        for _ in range(2):
+    def test_covers_and_background_use_the_same_limits(self):
+        for _ in range(5):
             self.assertIsNone(self.client.request('pic')[1])
-        self.assertIn('50 秒后重试', self.client.request('pic')[1])
-        self.assertIsNone(self.client.request('url')[1])
+        self.assertIn('10 秒后重试', self.client.request('url')[1])
+        self.now += 10
+        for _ in range(5):
+            self.assertIsNone(self.client.request('search', background=True)[1])
+        self.assertIn('50 秒后重试', self.client.request('url')[1])
+        self.assertEqual(len(self.session.calls), 10)
 
     def test_playback_deadline_expires_in_queue_without_dispatching_a_request(self):
         with process_lock(self.path + '.lock'):
